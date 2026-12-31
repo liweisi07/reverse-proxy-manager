@@ -5,7 +5,7 @@ Nginx + Let's Encrypt 反向代理一键管理，带交互菜单。
 ## 一键脚本
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/liweisi07/reverse-proxy-manager/main/reverse-proxy.sh | bash
+bash <(curl -fsSL https://raw.githubusercontent.com/liweisi07/reverse-proxy-manager/main/reverse-proxy.sh)
 ```
 
 > 需要 root 运行。运行前先把域名解析到服务器公网 IP。
