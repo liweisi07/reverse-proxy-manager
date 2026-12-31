@@ -15,6 +15,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/liweisi07/reverse-proxy-mana
 - **添加绑定**：手动输入域名和后端端口，自动安装 Nginx + certbot、写反代配置、申请 HTTPS 证书并强制跳转
 - **已绑定列表**：列出全部已绑定域名，选中后可**修改**（换域名/端口，留空保持原值）或**删除**（可选删证书）
 - **查看状态**：每条绑定的后端端口连通性与 HTTPS 状态码
+- **安装快捷键 z**：把脚本装到 `/usr/local/bin/z`，以后终端输入 `z` 回车直接进入
 - **卸载全部**：删除全部反代配置，可选删除证书；不卸载 Nginx，不动后端服务
 
 ## 说明
