@@ -18,6 +18,10 @@ bash <(curl -fsSL https://raw.githubusercontent.com/liweisi07/reverse-proxy-mana
 - **安装快捷键 z**：把脚本装到 `/usr/local/bin/z`，以后终端输入 `z` 回车直接进入
 - **卸载全部**：删除全部反代配置，可选删除证书；不卸载 Nginx，不动后端服务
 
+## Docker Nginx 自动识别
+
+如果 80 端口被 Docker 里的 Nginx 容器占用（host 网络、配置挂载到宿主机），脚本会自动识别：反代配置写进挂载的 `conf.d`、证书用 webroot 方式申请后同步到挂载的 `certs` 目录、在容器内 reload，并安装 certbot 续期钩子（续期后自动同步新证书并 reload）。已有的站点配置会自动导入已绑定列表。
+
 ## 说明
 
 - 反代目标为 `127.0.0.1:<手动输入的端口>`
