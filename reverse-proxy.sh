@@ -252,6 +252,23 @@ EOF
   echo "卸载完成（Nginx 本身未卸载，后端服务未动）。"
 }
 
+do_shortcut() {
+  local target="/usr/local/bin/z"
+  if [ -e "$target" ]; then
+    read -rp "$target 已存在，覆盖更新为最新版脚本？(y/N): " yn </dev/tty
+    [ "$yn" = "y" ] || [ "$yn" = "Y" ] || { echo "已取消。"; return; }
+  fi
+  echo "正在安装快捷键 z ..."
+  if curl -fsSL "https://raw.githubusercontent.com/liweisi07/reverse-proxy-manager/main/reverse-proxy.sh" -o "$target.tmp" && [ -s "$target.tmp" ]; then
+    mv "$target.tmp" "$target"
+    chmod +x "$target"
+    echo "完成！以后在终端输入 z 回车就能进入本脚本。"
+  else
+    rm -f "$target.tmp"
+    echo "下载失败，检查网络后重试。"
+  fi
+}
+
 while true; do
   count=$(list_domains | grep -c . || true)
   echo "================================"
@@ -262,15 +279,17 @@ while true; do
   echo " 2. 已绑定列表（修改 / 删除）"
   echo " 3. 查看状态"
   echo " 4. 卸载全部反代"
-  echo " 5. 退出"
+  echo " 5. 安装快捷键 z（以后输入 z 进入）"
+  echo " 6. 退出"
   echo "================================"
-  read -rp "请选择（1-5）: " choice </dev/tty || exit 0
+  read -rp "请选择（1-6）: " choice </dev/tty || exit 0
   case "$choice" in
     1) do_add; pause ;;
     2) do_list; pause ;;
     3) do_status; pause ;;
     4) do_uninstall_all; pause ;;
-    5) exit 0 ;;
-    *) echo "输入不对，请输入 1-5。" ;;
+    5) do_shortcut; pause ;;
+    6) exit 0 ;;
+    *) echo "输入不对，请输入 1-6。" ;;
   esac
 done
