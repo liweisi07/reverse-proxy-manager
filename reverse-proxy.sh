@@ -12,7 +12,7 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
-pause() { read -rp "按回车继续..." _; }
+pause() { read -rp "按回车继续..." _ </dev/tty; }
 
 load_state() {
   DOMAIN=""; PORT=""
@@ -72,20 +72,20 @@ reload_nginx() {
 
 do_install() {
   local domain port email
-  read -rp "请输入域名（如 cdt.example.com）: " domain
+  read -rp "请输入域名（如 cdt.example.com）: " domain </dev/tty
   if ! echo "$domain" | grep -Eq '^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$'; then
     echo "域名格式不对，已取消。"
     return
   fi
-  read -rp "请输入要反代的本机端口: " port
+  read -rp "请输入要反代的本机端口: " port </dev/tty
   if ! echo "$port" | grep -Eq '^[0-9]+$' || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
     echo "端口不对，已取消。"
     return
   fi
-  read -rp "证书通知邮箱（可留空）: " email
+  read -rp "证书通知邮箱（可留空）: " email </dev/tty
 
   echo "请确认 $domain 已解析到本机公网 IP，否则证书申请会失败。"
-  read -rp "确认继续？(y/N): " yn
+  read -rp "确认继续？(y/N): " yn </dev/tty
   [ "$yn" = "y" ] || [ "$yn" = "Y" ] || { echo "已取消。"; return; }
 
   ensure_nginx || return
@@ -123,7 +123,7 @@ do_reset() {
     return
   fi
   echo "当前绑定：$DOMAIN -> 127.0.0.1:$PORT"
-  read -rp "重置会删掉当前反代配置并重新绑定，继续？(y/N): " yn
+  read -rp "重置会删掉当前反代配置并重新绑定，继续？(y/N): " yn </dev/tty
   [ "$yn" = "y" ] || [ "$yn" = "Y" ] || { echo "已取消。"; return; }
   rm -f "$(conf_path "$DOMAIN")"
   rm -f "$STATE_FILE"
@@ -139,11 +139,11 @@ do_uninstall() {
     return
   fi
   echo "当前绑定：$DOMAIN -> 127.0.0.1:$PORT"
-  read -rp "确认卸载该反代？(y/N): " yn
+  read -rp "确认卸载该反代？(y/N): " yn </dev/tty
   [ "$yn" = "y" ] || [ "$yn" = "Y" ] || { echo "已取消。"; return; }
   rm -f "$(conf_path "$DOMAIN")"
   reload_nginx
-  read -rp "同时删除该域名的 HTTPS 证书？(y/N): " yn2
+  read -rp "同时删除该域名的 HTTPS 证书？(y/N): " yn2 </dev/tty
   if [ "$yn2" = "y" ] || [ "$yn2" = "Y" ]; then
     certbot delete --cert-name "$DOMAIN" --non-interactive 2>/dev/null || echo "证书删除失败或不存在，忽略。"
   fi
@@ -185,7 +185,7 @@ while true; do
   echo " 4. 卸载反代"
   echo " 5. 退出"
   echo "================================"
-  read -rp "请选择（1-5）: " choice
+  read -rp "请选择（1-5）: " choice </dev/tty || exit 0
   case "$choice" in
     1) do_install; pause ;;
     2) do_reset; pause ;;
