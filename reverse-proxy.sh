@@ -437,6 +437,102 @@ do_shortcut() {
   fi
 }
 
+do_lock_port() {
+  local domains=() d i sel port container
+  while IFS= read -r d; do [ -n "$d" ] && domains+=("$d"); done <<EOF
+$(list_domains)
+EOF
+  if [ "${#domains[@]}" -eq 0 ]; then echo "暂无已绑定域名。"; return; fi
+  echo "---- 选择要锁定后端端口的绑定 ----"
+  i=1
+  for d in "${domains[@]}"; do echo " $i. $d -> 127.0.0.1:$(get_port "$d")"; i=$((i+1)); done
+  echo " 0. 返回"
+  read -rp "选择编号: " sel </dev/tty
+  [ "$sel" = "0" ] && return
+  if ! echo "$sel" | grep -Eq '^[0-9]+$' || [ "$sel" -lt 1 ] || [ "$sel" -gt "${#domains[@]}" ]; then
+    echo "编号不对，已返回。"; return
+  fi
+  d="${domains[$((sel-1))]}"; port="$(get_port "$d")"
+  command -v docker >/dev/null 2>&1 || { echo "未检测到 Docker，无法自动锁定。"; return; }
+  container=$(docker ps --format '{{.Names}} {{.Ports}}' | awk -v p=":$port->" '$0 ~ p {print $1; exit}')
+  if [ -z "$container" ]; then
+    echo "没找到把 $port 端口映射出来的 Docker 容器，可能已经只听本机或不是 Docker 部署。"
+    ss -tlnp 2>/dev/null | grep ":$port " || true
+    return
+  fi
+  echo "将把容器 $container 的 $port 端口改成只听 127.0.0.1，公网只能走域名 $d 访问。"
+  echo "容器会重建（数据卷、环境变量、重启策略原样保留），服务断几秒。"
+  read -rp "确认继续？(y/N): " yn </dev/tty
+  [ "$yn" = "y" ] || [ "$yn" = "Y" ] || { echo "已取消。"; return; }
+  command -v python3 >/dev/null 2>&1 || { echo "需要 python3 才能安全重建容器。"; return; }
+  local script
+  script=$(docker inspect "$container" | LOCK_PORT="$port" python3 -c '
+import json, os, shlex, sys
+info = json.load(sys.stdin)[0]
+lock = os.environ["LOCK_PORT"]
+name = info["Name"].lstrip("/")
+hc = info.get("HostConfig", {})
+args = ["docker", "run", "-d", "--name", name]
+rp = hc.get("RestartPolicy", {}).get("Name", "")
+if rp and rp != "no":
+    args += ["--restart", rp]
+net = hc.get("NetworkMode", "")
+if net and net not in ("default", "bridge"):
+    args += ["--network", net]
+for cport, binds in (hc.get("PortBindings") or {}).items():
+    for b in binds or []:
+        host_ip = b.get("HostIp", "")
+        host_port = b.get("HostPort", "")
+        if host_port == lock:
+            host_ip = "127.0.0.1"
+        spec = f"{host_ip}:{host_port}:{cport}" if host_ip else f"{host_port}:{cport}"
+        args += ["-p", spec]
+for m in info.get("Mounts", []):
+    if m.get("Type") == "bind":
+        spec = m["Source"] + ":" + m["Destination"]
+        if not m.get("RW", True):
+            spec += ":ro"
+        args += ["-v", spec]
+    elif m.get("Type") == "volume" and m.get("Name"):
+        args += ["-v", m["Name"] + ":" + m["Destination"]]
+skip = ("PATH=", "LANG=", "PYTHON_VERSION=", "PYTHON_SHA256=", "PYTHONUNBUFFERED=", "PYTHONDONTWRITEBYTECODE=", "PIP_NO_CACHE_DIR=")
+for e in info.get("Config", {}).get("Env", []) or []:
+    if e.startswith(skip):
+        continue
+    args += ["-e", e]
+args.append(info["Config"]["Image"])
+cmd = info.get("Config", {}).get("Cmd") or []
+args += cmd
+print(" ".join(shlex.quote(a) for a in args))
+')
+  if [ -z "$script" ]; then echo "生成重建命令失败，已取消。"; return; fi
+  echo "重建命令：$script"
+  docker stop "$container" && docker rm "$container" || { echo "停止旧容器失败。"; return; }
+  eval "$script" || { echo "新容器启动失败，请用上面的重建命令手动恢复。"; return; }
+  sleep 3
+  echo "当前监听："
+  ss -tlnp 2>/dev/null | grep ":$port " || docker ps --filter "name=$container" --format '{{.Names}} {{.Ports}}'
+  echo -n "域名访问："
+  code=$(curl -sk -o /dev/null -m 5 -w '%{http_code}' --resolve "$d:443:127.0.0.1" "https://$d" || echo 000)
+  echo "HTTPS 状态码 $code"
+}
+
+do_update() {
+  local url="https://raw.githubusercontent.com/liweisi07/reverse-proxy-manager/main/reverse-proxy.sh"
+  local tmp
+  tmp=$(mktemp /tmp/reverse-proxy.XXXXXX.sh)
+  echo "正在下载最新版脚本..."
+  if ! curl -fsSL "$url" -o "$tmp" || [ ! -s "$tmp" ] || ! bash -n "$tmp"; then
+    rm -f "$tmp"; echo "下载或校验失败，未更新。"; return
+  fi
+  if [ -e /usr/local/bin/z ]; then
+    cp "$tmp" /usr/local/bin/z && chmod +x /usr/local/bin/z
+    echo "快捷键 z 已更新到最新版。"
+  fi
+  echo "切换到新版脚本..."
+  exec bash "$tmp"
+}
+
 while true; do
   count=$(list_domains | grep -c . || true)
   echo "================================"
@@ -449,16 +545,20 @@ while true; do
   echo " 3. 查看状态"
   echo " 4. 卸载全部反代"
   echo " 5. 安装快捷键 z（以后输入 z 进入）"
-  echo " 6. 退出"
+  echo " 6. 锁定后端端口（只允许域名访问）"
+  echo " 7. 更新脚本"
+  echo " 8. 退出"
   echo "================================"
-  read -rp "请选择（1-6）: " choice </dev/tty || exit 0
+  read -rp "请选择（1-8）: " choice </dev/tty || exit 0
   case "$choice" in
     1) do_add; pause ;;
     2) do_list; pause ;;
     3) do_status; pause ;;
     4) do_uninstall_all; pause ;;
     5) do_shortcut; pause ;;
-    6) exit 0 ;;
-    *) echo "输入不对，请输入 1-6。" ;;
+    6) do_lock_port; pause ;;
+    7) do_update ;;
+    8) exit 0 ;;
+    *) echo "输入不对，请输入 1-8。" ;;
   esac
 done
