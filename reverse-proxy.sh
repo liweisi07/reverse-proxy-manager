@@ -6,6 +6,39 @@ set -u
 STATE_DIR="${RP_STATE_DIR:-/etc/reverse-proxy-manager}"
 BIND_DIR="$STATE_DIR/bindings"
 CONF_DIR="${RP_CONF_DIR:-/etc/nginx/conf.d}"
+CERT_DIR="${RP_CERT_DIR:-}"
+WEBROOT="${RP_WEBROOT:-}"
+MODE="host"
+NGINX_CONTAINER=""
+
+# 检测 Docker 里的 Nginx（host 网络占 80、配置挂载到宿主机）
+detect_mode() {
+  [ -n "${RP_CONF_DIR:-}" ] && return 0
+  command -v docker >/dev/null 2>&1 || return 0
+  local name image mounts src dst
+  while read -r name image; do
+    case "$image" in *nginx*) ;; *) continue;; esac
+    mounts=$(docker inspect "$name" --format '{{range .Mounts}}{{.Source}}|{{.Destination}}{{"\n"}}{{end}}' 2>/dev/null) || continue
+    local conf_src="" cert_src="" web_src=""
+    while IFS='|' read -r src dst; do
+      case "$dst" in
+        /etc/nginx/conf.d) conf_src="$src";;
+        /etc/nginx/certs) cert_src="$src";;
+        /var/www/html) web_src="$src";;
+      esac
+    done <<EOF
+$mounts
+EOF
+    if [ -n "$conf_src" ] && [ -n "$cert_src" ] && [ -n "$web_src" ]; then
+      MODE="docker"; NGINX_CONTAINER="$name"
+      CONF_DIR="$conf_src"; CERT_DIR="$cert_src"; WEBROOT="$web_src"
+      return 0
+    fi
+  done <<EOF
+$(docker ps --format '{{.Names}} {{.Image}}' 2>/dev/null)
+EOF
+}
+detect_mode
 
 if [ "$(id -u)" -ne 0 ] && [ -z "${RP_TEST:-}" ]; then
   echo "请用 root 运行：sudo bash $0"
@@ -13,7 +46,13 @@ if [ "$(id -u)" -ne 0 ] && [ -z "${RP_TEST:-}" ]; then
 fi
 
 pause() { read -rp "按回车继续..." _ </dev/tty; }
-conf_path() { echo "$CONF_DIR/rp-$1.conf"; }
+conf_path() {
+  local conf=""
+  [ -f "$(bind_path "$1")" ] && conf=$(grep '^CONF=' "$(bind_path "$1")" | cut -d= -f2)
+  if [ -n "$conf" ]; then echo "$CONF_DIR/$conf";
+  elif [ "$MODE" = "docker" ]; then echo "$CONF_DIR/$1.conf";
+  else echo "$CONF_DIR/rp-$1.conf"; fi
+}
 bind_path() { echo "$BIND_DIR/$1"; }
 
 # 兼容旧版单绑定 state 文件，迁移到 bindings/
@@ -29,8 +68,28 @@ migrate_old() {
   fi
 }
 
+valid_domain() { echo "$1" | grep -Eq '^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$'; }
+valid_port() { echo "$1" | grep -Eq '^[0-9]+$' && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
+
+import_existing() {
+  [ -d "$CONF_DIR" ] || return 0
+  mkdir -p "$BIND_DIR"
+  local f domain port
+  for f in "$CONF_DIR"/*.conf; do
+    [ -f "$f" ] || continue
+    domain=$(grep -m1 -o 'server_name[[:space:]][^;]*' "$f" | awk '{print $2}')
+    [ -n "$domain" ] && [ "$domain" != "_" ] || continue
+    valid_domain "$domain" || continue
+    [ -f "$(bind_path "$domain")" ] && continue
+    port=$(grep -m1 -o 'proxy_pass http://127.0.0.1:[0-9]*' "$f" | grep -o '[0-9]*$')
+    [ -n "$port" ] || continue
+    printf 'PORT=%s\nCONF=%s\n' "$port" "$(basename "$f")" > "$(bind_path "$domain")"
+  done
+}
+
 list_domains() {
   migrate_old
+  import_existing
   [ -d "$BIND_DIR" ] || return 0
   ls -1 "$BIND_DIR" 2>/dev/null | sort
 }
@@ -77,8 +136,22 @@ EOF
 }
 
 reload_nginx() {
+  if [ "$MODE" = "docker" ]; then
+    if docker exec "$NGINX_CONTAINER" nginx -t; then
+      docker exec "$NGINX_CONTAINER" nginx -s reload
+      return 0
+    fi
+    echo "Nginx 配置有误，未重载。"
+    return 1
+  fi
+  # pid 文件为空/不对时，按主进程号修复，避免误启动抢端口
+  local master
+  master=$(pgrep -f 'nginx: master process' | head -1)
+  if [ -n "$master" ]; then
+    [ "$(cat /run/nginx.pid 2>/dev/null)" = "$master" ] || echo "$master" > /run/nginx.pid
+  fi
   if nginx -t; then
-    systemctl reload nginx 2>/dev/null || nginx -s reload
+    if [ -n "$master" ]; then nginx -s reload; else nginx; fi
     return 0
   else
     echo "Nginx 配置有误，未重载。"
@@ -86,12 +159,107 @@ reload_nginx() {
   fi
 }
 
-valid_domain() { echo "$1" | grep -Eq '^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$'; }
-valid_port() { echo "$1" | grep -Eq '^[0-9]+$' && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
+write_conf_docker() {
+  # $1域名 $2端口 $3是否带HTTPS(1/0)
+  local domain="$1" port="$2" https="$3"
+  mkdir -p "$CONF_DIR"
+  if [ "$https" = "1" ]; then
+    cat > "$(conf_path "$domain")" <<EOF
+server {
+    listen 80;
+    listen [::]:80;
+    server_name $domain;
+    location /.well-known/acme-challenge/ { root /var/www/html; }
+    location / { return 301 https://\$host\$request_uri; }
+}
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name $domain;
+    ssl_certificate /etc/nginx/certs/$domain.crt;
+    ssl_certificate_key /etc/nginx/certs/$domain.key;
+    location / {
+        proxy_pass http://127.0.0.1:$port;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }
+}
+EOF
+  else
+    cat > "$(conf_path "$domain")" <<EOF
+server {
+    listen 80;
+    listen [::]:80;
+    server_name $domain;
+    location /.well-known/acme-challenge/ { root /var/www/html; }
+    location / {
+        proxy_pass http://127.0.0.1:$port;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }
+}
+EOF
+  fi
+}
+
+install_renew_hook() {
+  [ "$MODE" = "docker" ] || return 0
+  local hook_dir="/etc/letsencrypt/renewal-hooks/deploy"
+  mkdir -p "$hook_dir"
+  cat > "$hook_dir/reverse-proxy.sh" <<EOF
+#!/bin/sh
+# certbot 续期后把新证书同步到 Docker Nginx 挂载目录并 reload
+for d in "$BIND_DIR"/*; do
+  [ -f "\$d" ] || continue
+  domain=\$(basename "\$d")
+  if [ -f "/etc/letsencrypt/live/\$domain/fullchain.pem" ]; then
+    cp "/etc/letsencrypt/live/\$domain/fullchain.pem" "$CERT_DIR/\$domain.crt"
+    cp "/etc/letsencrypt/live/\$domain/privkey.pem" "$CERT_DIR/\$domain.key"
+  fi
+done
+docker exec "$NGINX_CONTAINER" nginx -t && docker exec "$NGINX_CONTAINER" nginx -s reload
+EOF
+  chmod +x "$hook_dir/reverse-proxy.sh"
+}
 
 # install_binding 域名 端口 邮箱
 install_binding() {
   local domain="$1" port="$2" email="$3"
+  if [ "$MODE" = "docker" ]; then
+    command -v certbot >/dev/null 2>&1 || { apt-get update && apt-get install -y certbot || return 1; }
+    mkdir -p "$BIND_DIR"
+    printf 'PORT=%s\nCONF=%s.conf\n' "$port" "$domain" > "$(bind_path "$domain")"
+    write_conf_docker "$domain" "$port" 0
+    reload_nginx || return 1
+    echo "正在申请 HTTPS 证书（webroot 方式）..."
+    if [ -n "$email" ]; then
+      certbot certonly --webroot -w "$WEBROOT" -d "$domain" --non-interactive --agree-tos -m "$email"
+    else
+      certbot certonly --webroot -w "$WEBROOT" -d "$domain" --non-interactive --agree-tos --register-unsafely-without-email
+    fi
+    if [ $? -ne 0 ]; then
+      echo "证书申请失败。常见原因：域名没解析到本机、开了 Cloudflare 橙云代理、80 没放行。"
+      echo "HTTP 反代已生效，可先用 http://$domain 访问，修好后在列表里选修改重试。"
+      return 0
+    fi
+    cp "/etc/letsencrypt/live/$domain/fullchain.pem" "$CERT_DIR/$domain.crt"
+    cp "/etc/letsencrypt/live/$domain/privkey.pem" "$CERT_DIR/$domain.key"
+    write_conf_docker "$domain" "$port" 1
+    reload_nginx || return 1
+    install_renew_hook
+    echo "完成！访问 https://$domain"
+    return 0
+  fi
   ensure_nginx || return 1
   write_conf "$domain" "$port"
   reload_nginx || return 1
@@ -215,7 +383,7 @@ EOF
     echo "状态：暂无绑定"
     return
   fi
-  nginx -t 2>&1 | tail -2
+  if [ "$MODE" = "docker" ]; then docker exec "$NGINX_CONTAINER" nginx -t 2>&1 | tail -2; else nginx -t 2>&1 | tail -2; fi
   for d in "${domains[@]}"; do
     port="$(get_port "$d")"
     echo "---- $d -> 127.0.0.1:$port"
@@ -274,6 +442,7 @@ while true; do
   echo "================================"
   echo "      反向代理管理"
   echo " 已绑定：$count 条"
+  [ "$MODE" = "docker" ] && echo " 模式：Docker Nginx（容器 $NGINX_CONTAINER，配置 $CONF_DIR）"
   echo "================================"
   echo " 1. 添加绑定（域名 + 手动端口）"
   echo " 2. 已绑定列表（修改 / 删除）"
